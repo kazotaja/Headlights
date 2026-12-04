@@ -435,5 +435,58 @@ function buildWorld(scene) {
     map: glow, color: 0x000000, transparent: true, opacity: 0.70, depthWrite: false
   }), 0, 0.058, car);
 
-  return { car, wheels, trashCans };
+  const sparkLimit = 72;
+  const particles = [];
+  const sparkGeometry = new THREE.BufferGeometry();
+  const positions = new THREE.BufferAttribute(new Float32Array(sparkLimit * 3), 3).setUsage(THREE.DynamicDrawUsage);
+  const colors = new THREE.BufferAttribute(new Float32Array(sparkLimit * 3), 3).setUsage(THREE.DynamicDrawUsage);
+  sparkGeometry.setAttribute('position', positions);
+  sparkGeometry.setAttribute('color', colors);
+  sparkGeometry.setDrawRange(0, 0);
+  const sparks = new THREE.Points(sparkGeometry, new THREE.PointsMaterial({
+    size: 0.09, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
+  }));
+  sparks.frustumCulled = false;
+  scene.add(sparks);
+
+  function throwSparks({ x, z, nx, nz, strength, scrape }) {
+    const count = Math.min(scrape ? 9 : 20, Math.ceil(strength * 2.3));
+    for (let i = 0; i < count && particles.length < sparkLimit; i++) {
+      const outward = 0.45 + random() * 2.4;
+      const across = (random() - 0.5) * (scrape ? 7 : 4.5);
+      const life = 0.15 + random() * 0.28;
+      particles.push({
+        x: x + nx * 0.07, y: 0.46 + random() * 0.28, z: z + nz * 0.07,
+        vx: nx * outward - nz * across, vy: 0.5 + random() * 2.8, vz: nz * outward + nx * across,
+        life, duration: life
+      });
+    }
+  }
+
+  function updateSparks(dt) {
+    if (particles.length === 0) return;
+    let active = 0;
+    for (const spark of particles) {
+      spark.life -= dt;
+      if (spark.life <= 0 || spark.y < 0) continue;
+      spark.vy -= 9.8 * dt;
+      spark.x += spark.vx * dt;
+      spark.y += spark.vy * dt;
+      spark.z += spark.vz * dt;
+      const heat = spark.life / spark.duration;
+      positions.setXYZ(active, spark.x, spark.y, spark.z);
+      colors.setXYZ(active, heat, heat * heat * 0.68, heat ** 3 * 0.28);
+      particles[active++] = spark;
+    }
+    particles.length = active;
+    sparkGeometry.setDrawRange(0, active);
+    positions.needsUpdate = colors.needsUpdate = true;
+  }
+
+  function clearSparks() {
+    particles.length = 0;
+    sparkGeometry.setDrawRange(0, 0);
+  }
+
+  return { car, wheels, trashCans, throwSparks, updateSparks, clearSparks };
 }

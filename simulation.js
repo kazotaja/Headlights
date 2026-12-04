@@ -9,7 +9,8 @@ const HeadlightsSimulation = (() => {
   const wheelbase = 2.63;
   const maxSteering = 0.60;
   const carClearance = 2.31;
-  const driveSpeed = { patrol: 5.2, chase: 10.1, search: 4.8 };
+  const attackThreshold = 0.48;
+  const ramThreshold = 0.74;
   const cans = [
     { x: 18.4, z: 12.0 }, { x: 19.1, z: 13.05 },
     { x: -18.4, z: 7.9 }, { x: -17.25, z: 7.7 },
@@ -45,6 +46,7 @@ const HeadlightsSimulation = (() => {
   const nodes = nodeCoordinates.map(([x, z]) => ({ x, z }));
   const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
   const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
+  const mix = (from, to, amount) => from + (to - from) * amount;
 
   function inBounds(point, margin) {
     return point.x >= bounds.minX + margin && point.x <= bounds.maxX - margin
@@ -160,10 +162,10 @@ const HeadlightsSimulation = (() => {
     const dx = player.x - car.x;
     const dz = player.z - car.z;
     const range = Math.hypot(dx, dz);
-    const chasing = car.mode === 'chase';
-    if (range > (chasing ? 37 : 31)) return false;
+    const tracking = car.mode === 'follow' || car.mode === 'chase';
+    if (range > (tracking ? 38 : 32)) return false;
     const front = -Math.sin(car.yaw) * dx - Math.cos(car.yaw) * dz;
-    if (range > 5.5 && front < range * (chasing ? 0.04 : 0.44)) return false;
+    if (range > 5.5 && front < range * (tracking ? 0.03 : 0.44)) return false;
     return obstacles.every(box => box.height < 1.2 || !segmentIntersects(car, player, box));
   }
 
@@ -176,9 +178,10 @@ const HeadlightsSimulation = (() => {
       },
       car: {
         ...nodes[patrol[0]], yaw: Math.PI / 2, speed: 0, steer: 0, gear: 1, shiftIn: 0,
-        travel: 0, mode: 'patrol', patrolIndex: 1,
+        travel: 0, mode: 'patrol', patrolIndex: 1, pressure: 0, load: 0,
         route: [], repathIn: 0, unseen: 0, lastSeen: null, searchLeft: 0,
-        searchTargets: [], searchIndex: 0, progress: null, maneuver: null
+        searchTargets: [], searchIndex: 0, progress: null, maneuver: null,
+        lunge: null, lungeCooldown: 0, backOut: 0, impact: null, impactCooldown: 0
       },
       cans: cans.map(({ x, z }) => ({ x, z, vx: 0, vz: 0, yaw: 0, roll: 0, tip: 0, tipped: false })),
       canImpact: 0
@@ -297,6 +300,38 @@ const HeadlightsSimulation = (() => {
       && obstacles.every(box => !bodyOverlapsBox(car, box));
   }
 
+  function collisionNormal(car) {
+    const c = Math.cos(car.yaw);
+    const s = Math.sin(car.yaw);
+    const width = carWidth / 2 + 0.045;
+    const length = carLength / 2 + 0.045;
+    const extentX = width * Math.abs(c) + length * Math.abs(s);
+    const extentZ = width * Math.abs(s) + length * Math.abs(c);
+    if (car.x < bounds.minX + extentX) return { x: 1, z: 0 };
+    if (car.x > bounds.maxX - extentX) return { x: -1, z: 0 };
+    if (car.z < bounds.minZ + extentZ) return { x: 0, z: 1 };
+    if (car.z > bounds.maxZ - extentZ) return { x: 0, z: -1 };
+
+    const box = obstacles.find(obstacle => bodyOverlapsBox(car, obstacle));
+    const dx = car.x - (box.minX + box.maxX) / 2;
+    const dz = car.z - (box.minZ + box.maxZ) / 2;
+    const boxWidth = (box.maxX - box.minX) / 2;
+    const boxLength = (box.maxZ - box.minZ) / 2;
+    let shallowest = Infinity;
+    let normal;
+    for (const [x, z] of [[1, 0], [0, 1], [c, -s], [s, c]]) {
+      const offset = dx * x + dz * z;
+      const depth = boxWidth * Math.abs(x) + boxLength * Math.abs(z)
+        + width * Math.abs(x * c - z * s) + length * Math.abs(x * s + z * c) - Math.abs(offset);
+      if (depth < shallowest) {
+        shallowest = depth;
+        const sign = offset < 0 ? -1 : 1;
+        normal = { x: x * sign, z: z * sign, box };
+      }
+    }
+    return normal;
+  }
+
   function canReenterRoad(start, node) {
     const dx = node.x - start.x;
     const dz = node.z - start.z;
@@ -340,7 +375,7 @@ const HeadlightsSimulation = (() => {
     return { pose, clear };
   }
 
-  function chooseSteer(car, target, gear, reach) {
+  function chooseSteer(car, target, gear, reach, urgency = 0) {
     const error = headingError(car, target, gear);
     const aim = clamp(error * 1.55 * gear, -maxSteering, maxSteering);
     const gap = distance(car, target);
@@ -349,8 +384,9 @@ const HeadlightsSimulation = (() => {
       const { pose, clear } = probeDrive(car, steer, gear, reach);
       const remaining = distance(pose, target);
       const alignment = remaining < 1.1 ? 0 : Math.abs(headingError(pose, target, gear));
-      const score = Math.min(clear, 2.4) * 1.25 + 0.7 * (gap - remaining)
-        - 0.8 * alignment - 0.7 * Math.abs(steer - aim);
+      const score = Math.min(clear, 2.4) * mix(1.25, 0.72, urgency)
+        + mix(0.7, 1.12, urgency) * (gap - remaining)
+        - mix(0.8, 1.05, urgency) * alignment - 0.7 * Math.abs(steer - aim);
       if (!best || score > best.score) best = { steer, clear, score };
     }
     return best;
@@ -418,7 +454,8 @@ const HeadlightsSimulation = (() => {
       return;
     }
 
-    const speed = brakeAtEnd ? Math.min(2.6, Math.sqrt(2 * 5 * remaining)) : 2.6;
+    const topSpeed = mix(2.6, 4.7, drivingUrgency(car));
+    const speed = brakeAtEnd ? Math.min(topSpeed, Math.sqrt(2 * 7 * remaining)) : topSpeed;
     const previousTravel = car.travel;
     applyDrive(car, steer, gear * speed, dt, remaining);
     action.remaining -= Math.abs(car.travel - previousTravel);
@@ -431,16 +468,42 @@ const HeadlightsSimulation = (() => {
     }
   }
 
+  function drivingUrgency(car) {
+    if (car.mode === 'chase') return clamp((car.pressure - attackThreshold) / (1 - attackThreshold), 0, 1);
+    if (car.mode === 'search') return car.pressure * 0.48;
+    return 0;
+  }
+
+  function pointAhead(car) {
+    const lead = Math.min(0.52, distance(car, car.lastSeen) / 30) * drivingUrgency(car);
+    const { x, z, vx, vz } = car.lastSeen;
+    const point = { x: x + vx * lead, z: z + vz * lead };
+    if (canPlayerStand(point.x, point.z) && obstacles.every(box => !segmentIntersects(car.lastSeen, point, box))) {
+      return point;
+    }
+    return car.lastSeen;
+  }
+
   function updateIntent(car, player, dt) {
     car.repathIn -= dt;
     if (hasLineOfSight(car, player)) {
-      if (car.mode !== 'chase') car.repathIn = 0;
-      car.mode = 'chase';
-      car.lastSeen = { x: player.x, z: player.z };
+      car.pressure = Math.min(1, car.pressure + dt * (distance(car, player) < 20 ? 0.205 : 0.15));
+      const mode = car.pressure >= attackThreshold ? 'chase' : 'follow';
+      if (car.mode !== mode) {
+        car.mode = mode;
+        car.repathIn = 0;
+      }
+      const prior = car.lastSeen;
+      const continuous = prior && car.unseen === 0;
+      car.lastSeen = {
+        x: player.x, z: player.z,
+        vx: continuous ? mix(prior.vx ?? 0, clamp((player.x - prior.x) / dt, -sprintSpeed, sprintSpeed), 0.2) : 0,
+        vz: continuous ? mix(prior.vz ?? 0, clamp((player.z - prior.z) / dt, -sprintSpeed, sprintSpeed), 0.2) : 0
+      };
       car.unseen = 0;
-    } else if (car.mode === 'chase') {
+    } else if (car.mode === 'follow' || car.mode === 'chase') {
       car.unseen += dt;
-      if (car.unseen >= 1.45) {
+      if (car.unseen >= mix(1.45, 2.5, drivingUrgency(car))) {
         car.mode = 'search';
         car.searchLeft = Infinity;
         car.searchIndex = 0;
@@ -449,6 +512,7 @@ const HeadlightsSimulation = (() => {
         car.repathIn = 0;
       }
     } else if (car.mode === 'search') {
+      car.pressure = Math.max(0, car.pressure - 0.018 * dt);
       car.searchLeft -= dt;
       if (car.searchLeft <= 0) {
         car.mode = 'patrol';
@@ -458,23 +522,74 @@ const HeadlightsSimulation = (() => {
         ), 0);
         car.patrolIndex = (closest + 1) % patrol.length;
       }
+    } else {
+      car.pressure = Math.max(0, car.pressure - 0.07 * dt);
     }
 
     if (car.repathIn <= 0) {
       let target = nodes[patrol[car.patrolIndex]];
-      if (car.mode === 'chase') target = car.lastSeen;
+      if (car.mode === 'follow') target = car.lastSeen;
+      if (car.mode === 'chase') target = car.unseen === 0 ? pointAhead(car) : car.lastSeen;
       if (car.mode === 'search') target = car.searchTargets[car.searchIndex];
       car.route = planRoute(car, target);
-      car.repathIn = car.mode === 'chase' ? 0.24 : Infinity;
+      car.repathIn = car.mode === 'chase' ? mix(0.23, 0.11, drivingUrgency(car))
+        : car.mode === 'follow' ? 0.24 : Infinity;
     }
   }
 
+  function tryLunge(car, dt) {
+    if (!car.lunge && car.mode === 'chase' && car.pressure >= ramThreshold && car.lungeCooldown <= 0
+      && car.unseen === 0 && car.speed > -0.5 && distance(car, car.lastSeen) < 16
+      && Math.abs(headingError(car, car.lastSeen, 1)) < 0.42) {
+      // Commit to the visible player's line, even when the route planner would stop short.
+      const target = pointAhead(car);
+      const heading = Math.atan2(car.x - target.x, car.z - target.z);
+      car.lunge = { x: target.x - Math.sin(heading) * 2.8, z: target.z - Math.cos(heading) * 2.8, left: 1.12 };
+      car.lungeCooldown = 2.4;
+    }
+    if (!car.lunge) return false;
+    car.lunge.left -= dt;
+    if (car.lunge.left <= 0 || distance(car, car.lunge) < 1.1) {
+      car.lunge = null;
+      car.repathIn = 0;
+      return false;
+    }
+    const steer = clamp(headingError(car, car.lunge, 1) * 1.45, -0.48, 0.48);
+    const curveLimit = Math.sqrt(9.4 * wheelbase / Math.max(0.08, Math.abs(Math.tan(steer))));
+    car.gear = 1;
+    applyDrive(car, steer, Math.min(15.8, curveLimit), dt);
+    return true;
+  }
+
+  function retreatFromImpact(car, dt) {
+    car.backOut -= dt;
+    const reach = 1.4;
+    const options = [0, -0.38, 0.38];
+    const best = options.reduce((result, steer) => {
+      const { clear } = probeDrive(car, steer, car.gear, reach);
+      return clear > result.clear ? { clear, steer } : result;
+    }, { clear: 0, steer: 0 });
+    if (best.clear < 0.18) {
+      car.backOut = 0;
+      car.repathIn = 0;
+    }
+    applyDrive(car, best.steer, car.gear * Math.min(4.8, Math.sqrt(best.clear * 12)), dt);
+  }
+
   function moveCar(car, player, dt) {
+    car.impact = null;
+    car.impactCooldown -= dt;
+    car.lungeCooldown -= dt;
     updateIntent(car, player, dt);
+    if (car.backOut > 0) {
+      retreatFromImpact(car, dt);
+      return;
+    }
     if (car.maneuver) {
       followManeuver(car, dt);
       return;
     }
+    if (tryLunge(car, dt)) return;
     while (car.route.length && distance(car, car.route[0]) < (car.route.length > 1 ? 1.25 : 0.85)) {
       car.route.shift();
     }
@@ -486,7 +601,7 @@ const HeadlightsSimulation = (() => {
         if (car.searchLeft === Infinity) car.searchLeft = 10;
         car.searchIndex = (car.searchIndex + 1) % car.searchTargets.length;
       }
-      if (car.mode !== 'chase') car.repathIn = 0;
+      if (car.mode !== 'chase' && car.mode !== 'follow') car.repathIn = 0;
       applyDrive(car, 0, 0, dt);
       return;
     }
@@ -498,10 +613,11 @@ const HeadlightsSimulation = (() => {
     car.shiftIn -= dt;
     const angle = Math.abs(headingError(car, target, 1));
     const gap = distance(car, target);
+    const urgency = drivingUrgency(car);
     const progress = car.progress;
     if (!progress || distance(progress.target, target) > 2.2 || gap < progress.gap - 0.6) {
       car.progress = { target, gap, time: 0 };
-    } else if (progress.time > 2.15 && gap > 1.2) {
+    } else if (progress.time > mix(2.15, 0.95, urgency) && gap > 1.2) {
       // Stop before planning so the first arc starts at the same pose it was checked against.
       applyDrive(car, car.steer, 0, dt);
       if (car.speed === 0) {
@@ -516,41 +632,113 @@ const HeadlightsSimulation = (() => {
       progress.time += dt;
     }
 
-    const reach = 2.45 + car.speed ** 2 / 15;
-    let drive = chooseSteer(car, target, car.gear, reach);
+    const reach = 2.45 + car.speed ** 2 / mix(15, 30, urgency);
+    let drive = chooseSteer(car, target, car.gear, reach, urgency);
     if (car.shiftIn <= 0) {
-      const wantsReverse = car.gear === 1 && angle > 2.2 && gap < 7 && Math.abs(car.speed) < 3;
-      const wantsForward = car.gear === -1 && angle < 1.36;
+      const wantsReverse = car.gear === 1 && angle > mix(2.2, 1.98, urgency) && gap < mix(7, 11, urgency)
+        && Math.abs(car.speed) < mix(3, 5.2, urgency);
+      const wantsForward = car.gear === -1 && angle < mix(1.36, 1.57, urgency);
       if (wantsReverse || wantsForward || drive.clear < 0.55) {
-        const other = chooseSteer(car, target, -car.gear, reach);
+        const other = chooseSteer(car, target, -car.gear, reach, urgency);
         if (other.clear > 0.85) {
           car.gear *= -1;
-          car.shiftIn = 0.72;
+          car.shiftIn = mix(0.72, 0.24, urgency);
           drive = other;
         }
       }
     }
 
-    const topSpeed = car.gear === 1 ? driveSpeed[car.mode] : 2.75;
-    const curveLimit = Math.sqrt(5.1 * wheelbase / Math.max(0.06, Math.abs(Math.tan(drive.steer))));
-    const clearanceLimit = Math.sqrt(2 * 7 * Math.max(0, drive.clear - 0.32));
-    const goalLimit = Math.sqrt(2 * 4.8 * Math.max(0, gap - 0.55));
+    const following = clamp(car.pressure / attackThreshold, 0, 1);
+    const speedByMode = {
+      patrol: 5.2, follow: mix(6.6, 8.7, following),
+      chase: mix(10.6, 15.8, urgency), search: mix(4.8, 8.5, urgency)
+    };
+    const topSpeed = car.gear === 1 ? speedByMode[car.mode] : mix(2.75, 5.6, urgency);
+    const curveLimit = Math.sqrt(mix(5.1, 8.9, urgency) * wheelbase / Math.max(0.06, Math.abs(Math.tan(drive.steer))));
+    const clearanceLimit = Math.sqrt(2 * mix(7, 13, urgency) * Math.max(0, drive.clear - mix(0.32, 0.05, urgency)));
+    const tailGap = car.mode === 'follow' ? distance(car, car.lastSeen) - mix(14, 6, following) : Infinity;
+    const brakingGap = Math.max(0, Math.min(gap - mix(0.55, 0.03, urgency), tailGap));
+    const goalLimit = Math.sqrt(2 * mix(4.8, 8.5, urgency) * brakingGap);
     applyDrive(car, drive.steer, car.gear * Math.min(topSpeed, curveLimit, clearanceLimit, goalLimit), dt);
   }
 
   function applyDrive(car, steer, speed, dt, limit = Infinity) {
-    car.steer += clamp(steer - car.steer, -2.8 * dt, 2.8 * dt);
+    const urgency = drivingUrgency(car);
+    const steeringRate = mix(2.8, 5.2, urgency) * dt;
+    car.steer += clamp(steer - car.steer, -steeringRate, steeringRate);
     if (car.speed * speed < 0) speed = 0;
     const braking = Math.abs(speed) < Math.abs(car.speed);
-    const rate = (braking ? 8.6 : car.mode === 'chase' ? 5.05 : 3.2) * dt;
+    const acceleration = car.mode === 'chase' ? mix(5.2, 9.0, urgency) : mix(3.2, 7.0, urgency);
+    const rate = (braking ? mix(8.6, 14, urgency) : acceleration) * dt;
+    const load = clamp((Math.abs(speed) - Math.abs(car.speed)) / 5.5, 0, 1);
+    car.load = mix(car.load, load, Math.min(1, dt * 10));
     car.speed += clamp(speed - car.speed, -rate, rate);
     const travel = clamp(car.speed * dt, -limit, limit);
+    if (travel === 0) return;
     const next = drivenPose(car, car.steer, travel);
     if (isCarPoseClear(next)) {
       Object.assign(car, next);
       car.travel += travel;
-    } else {
-      car.speed = 0;
+      return;
+    }
+
+    // Keep the last clear pose on the arc before resolving the body contact.
+    let safe = 0;
+    let blocked = 1;
+    for (let i = 0; i < 7; i++) {
+      const fraction = (safe + blocked) / 2;
+      if (isCarPoseClear(drivenPose(car, car.steer, travel * fraction))) safe = fraction;
+      else blocked = fraction;
+    }
+    const normal = collisionNormal(drivenPose(car, car.steer, travel * blocked));
+    const contact = drivenPose(car, car.steer, travel * safe);
+    const dx = next.x - car.x;
+    const dz = next.z - car.z;
+    const intoWall = dx * normal.x + dz * normal.z;
+    const speedAlongWall = Math.hypot(dx - intoWall * normal.x, dz - intoWall * normal.z) / dt;
+    const speedIntoWall = Math.max(0, -intoWall / dt);
+    const scrape = speedAlongWall > 1.1 && speedIntoWall < speedAlongWall * 0.68;
+    Object.assign(car, contact);
+    car.travel += travel * safe;
+
+    if (car.impactCooldown <= 0 && Math.abs(car.speed) > (scrape ? 1.5 : 1.9)) {
+      const side = Math.cos(car.yaw) * normal.x - Math.sin(car.yaw) * normal.z;
+      const end = Math.sin(car.yaw) * normal.x + Math.cos(car.yaw) * normal.z;
+      const lateral = Math.abs(side) > 0.01 ? Math.sign(side) * carWidth / 2 : 0;
+      const longitudinal = Math.abs(end) > 0.01 ? Math.sign(end) * carLength / 2 : 0;
+      const x = car.x - Math.cos(car.yaw) * lateral - Math.sin(car.yaw) * longitudinal;
+      const z = car.z + Math.sin(car.yaw) * lateral - Math.cos(car.yaw) * longitudinal;
+      const box = normal.box;
+      car.impact = {
+        x: box ? clamp(x, box.minX, box.maxX) : x,
+        z: box ? clamp(z, box.minZ, box.maxZ) : z,
+        nx: normal.x, nz: normal.z, scrape,
+        strength: scrape ? speedAlongWall : Math.max(speedIntoWall, Math.abs(car.speed) * 0.5)
+      };
+      car.impactCooldown = scrape ? 0.15 : 0.32;
+    }
+
+    if (scrape) {
+      const slide = {
+        x: car.x + (dx - intoWall * normal.x) * (1 - safe) * 0.88,
+        z: car.z + (dz - intoWall * normal.z) * (1 - safe) * 0.88,
+        yaw: car.yaw
+      };
+      if (isCarPoseClear(slide)) {
+        car.travel += Math.sign(travel) * distance(car, slide);
+        Object.assign(car, slide);
+        car.speed = Math.sign(travel) * Math.min(Math.abs(car.speed), speedAlongWall * 0.88);
+        return;
+      }
+    }
+    car.speed = 0;
+    if (car.lunge || (car.mode === 'chase' && speedIntoWall > 1.9)) {
+      car.lunge = null;
+      car.lungeCooldown = Math.max(car.lungeCooldown, 3.2);
+      car.gear = travel > 0 ? -1 : 1;
+      car.shiftIn = mix(0.6, 0.2, urgency);
+      car.backOut = mix(0.56, 0.8, urgency);
+      car.repathIn = 0;
     }
   }
 

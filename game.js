@@ -66,12 +66,12 @@ function createEngineSound() {
     const dz = car.z - player.z;
     const distance = Math.hypot(dx, dz);
     const speed = Math.abs(car.speed);
-    const rate = speed * 4.6 + (car.mode === 'chase' ? 40 : 31);
+    const rate = 31 + speed * 3.8 + car.pressure * 13 + car.load * (7 + car.pressure * 21);
     const time = context.currentTime;
-    const level = audible ? 0.44 / (1 + (distance / 8) ** 1.7) : 0;
+    const level = audible ? (0.40 + car.load * car.pressure * 0.13) / (1 + (distance / 8) ** 1.7) : 0;
     synth.frequency.setTargetAtTime(rate, time, 0.13);
     harmonic.frequency.setTargetAtTime(rate * 2.04, time, 0.13);
-    filter.frequency.setTargetAtTime(115 + speed * 23 + (car.mode === 'chase' ? 44 : 0), time, 0.15);
+    filter.frequency.setTargetAtTime(115 + speed * 22 + car.pressure * 55 + car.load * 65, time, 0.15);
     motorLevel.gain.setTargetAtTime(level, time, 0.08);
     const lateral = (dx * Math.cos(player.yaw) - dz * Math.sin(player.yaw)) / Math.max(distance, 1);
     panner.pan.setTargetAtTime(lateral * 0.91, time, 0.11);
@@ -96,15 +96,33 @@ function createEngineSound() {
     crash.start();
   }
 
-  function canHit(car, player, impactSpeed) {
-    const dx = car.x - player.x;
-    const dz = car.z - player.z;
+  function soundAt(point, player) {
+    const dx = point.x - player.x;
+    const dz = point.z - player.z;
     const distance = Math.hypot(dx, dz);
-    const lateral = (dx * Math.cos(player.yaw) - dz * Math.sin(player.yaw)) / Math.max(distance, 1);
-    impact(0.25, 2310, Math.min(impactSpeed / 14, 0.62) / (1 + distance / 8), lateral);
+    return {
+      pan: (dx * Math.cos(player.yaw) - dz * Math.sin(player.yaw)) / Math.max(distance, 1),
+      gain: 1 / (1 + distance / 8)
+    };
   }
 
-  return { context, update, canHit, hit: () => impact(0.39, 650, 0.83) };
+  function canHit(car, player, impactSpeed) {
+    const { pan, gain } = soundAt(car, player);
+    impact(0.25, 2310, Math.min(impactSpeed / 14, 0.62) * gain, pan);
+  }
+
+  function wallHit(contact, player) {
+    const { pan, gain } = soundAt(contact, player);
+    const volume = Math.min(0.95, 0.16 + contact.strength * 0.092) * gain;
+    if (contact.scrape) {
+      impact(0.22, 1850, volume * 0.73, pan);
+    } else {
+      impact(0.38, 410, volume, pan);
+      impact(0.15, 1350, volume * 0.55, pan);
+    }
+  }
+
+  return { context, update, canHit, wallHit, hit: () => impact(0.39, 650, 0.83) };
 }
 
 function syncScreen() {
@@ -149,6 +167,7 @@ function takeControl() {
 function restart() {
   if (run.result === 'playing') return;
   run = HeadlightsSimulation.newRun();
+  world.clearSparks();
   keys.clear();
   accumulator = 0;
   jumpQueued = false;
@@ -221,6 +240,10 @@ function animate(time) {
       HeadlightsSimulation.step(run, input, stepTime);
       jumpQueued = input.jump = false;
       if (run.canImpact > 0) audio?.canHit(run.car, run.player, run.canImpact);
+      if (run.car.impact) {
+        world.throwSparks(run.car.impact);
+        audio?.wallHit(run.car.impact, run.player);
+      }
       accumulator -= stepTime;
     }
     if (run.result !== 'playing') {
@@ -250,6 +273,7 @@ function animate(time) {
     shell.rotation.y = can.roll;
   });
   if (staminaLevel.value !== player.stamina) staminaLevel.value = player.stamina;
+  world.updateSparks(active || run.result === 'dead' ? elapsed : 0);
   audio?.update(car, player, active && run.result === 'playing');
   renderer.render(scene, camera);
   window.requestAnimationFrame(animate);
