@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A first-person survival horror game set in an empty strip mall.">
+  <meta name="theme-color" content="#0a1116">
+  <title>Headlights</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="vendor/three.min.js"></script>
+  <script defer src="simulation.js"></script>
+  <script defer src="world.js"></script>
+  <script defer src="game.js"></script>
+</head>
+<body>
+  <main id="game" aria-label="Headlights, a first-person survival horror game">
+    <div id="frame" aria-hidden="true"></div>
+    <div id="shade" aria-hidden="true"></div>
+    <div id="hud">
+      <p id="objective">Reach the lit exit</p>
+      <span id="reticle" aria-hidden="true"></span>
+      <div id="stamina">
+        <label for="stamina-level">Stamina</label>
+        <meter id="stamina-level" min="0" max="1" low="0.22" optimum="1" value="1"></meter>
+      </div>
+    </div>
+    <div id="overlay">
+      <h1 id="title">Headlights</h1>
+      <button id="capture" type="button">Click to play</button>
+      <p id="controls"><kbd>W A S D</kbd> Move <span>·</span> <kbd>Mouse</kbd> Look <span>·</span> <kbd>Space</kbd> Jump <span>·</span> <kbd>Shift</kbd> Sprint</p>
+      <p id="status" role="status" hidden></p>
+      <button id="restart" type="button" hidden>Press R to restart</button>
+    </div>
+  </main>
+  <noscript>Enable JavaScript to play Headlights.</noscript>
+</body>
+</html>
