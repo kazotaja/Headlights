@@ -18,3 +18,7 @@ For an HTTP preview, run `python3 -m http.server 8765` in this directory, then v
 ## License
 
 Headlights is released under the [MIT License](LICENSE).
+
+## Pursuit diagnostics
+
+Run `node tests/pursuit.cjs` to replay seeded player placements and fixed cases around walls and tight turns. The test reports time to contact, time in reverse, and time spent recovering. Pass a different integer seed as an argument to sample other placements.
